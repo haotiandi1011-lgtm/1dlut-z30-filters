@@ -302,6 +302,292 @@ def _():
     assert ys == sorted(ys), "控制点 y 非单调"
 
 
+# --------------------------------------------------------------------------
+# Wi-Fi PTP/IP（协议事实见 .workbuddy/memory/2026-11-22.md）
+# --------------------------------------------------------------------------
+
+@check("PTP/IP：Init 包长度随主机名变化，主机 ID 必须是 12 字节")
+def _():
+    from z30fit import ptpip
+
+    host_id = bytes(range(12))
+    name = "Z30TONE-ABCD"
+    body = ptpip.build_init_body(host_id, name, 0x11223344)
+    expected = 8 + 12 + len(name.encode("utf-16-le")) + 2 + 4
+    assert len(body) == expected, f"Init 包体应 {expected} 字节，实际 {len(body)}"
+    # 15 字符名正好 56 字节——56 不是固定值
+    assert len(ptpip.build_init_body(host_id, "Z30TONE-ABCDEFG", 1)) == 56
+
+    ptype, conn = __import__("struct").unpack_from("<II", body, 0)
+    assert ptype == 1 and conn == 0x11223344
+    assert body[8:20] == host_id
+    # UTF-16LE 名 + NUL + 版本 1.0
+    assert body[20:20 + len(name.encode("utf-16-le"))] == name.encode("utf-16-le")
+    nul = 20 + len(name.encode("utf-16-le"))
+    assert body[nul:nul + 2] == b"\x00\x00"
+    assert __import__("struct").unpack_from("<I", body, nul + 2)[0] == 0x00010000
+
+    rid, rname = ptpip.random_identity()
+    assert len(rid) == 12 and rname.startswith("Z30TONE-") and rname.isascii()
+    assert len(rname) == 15, f"主机名应为 15 字符，实际 {len(rname)}"
+    assert len(ptpip.build_init_body(rid, rname, 1)) == 56
+
+    try:
+        ptpip.build_init_body(bytes(16), "X", 1)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("16 字节 GUID 没有被拒绝")
+
+
+@check("PTP/IP：操作请求与数据阶段按实测分帧（写用 EndData）")
+def _():
+    import struct
+    from z30fit import ptpip
+
+    req = ptpip.build_operation_request(0x90CD, 7, (0xD8, 0), data_phase=2)
+    ptype, phase = struct.unpack_from("<II", req, 0)
+    opcode = struct.unpack_from("<H", req, 8)[0]
+    txn = struct.unpack_from("<I", req, 10)[0]
+    assert (ptype, phase, opcode, txn) == (6, 2, 0x90CD, 7)
+    assert struct.unpack_from("<II", req, 14) == (0xD8, 0)
+
+    start = ptpip.build_start_data(7, 614)
+    assert struct.unpack_from("<IIQ", start, 0) == (9, 7, 614)
+
+    payload = bytes(range(256)) * 2 + bytes(102)
+    end = ptpip.build_end_data(7, payload)
+    assert len(end) == 8 + 614
+    assert struct.unpack_from("<II", end, 0) == (12, 7)
+    assert end[8:] == payload
+
+
+@check("PTP/IP：身份首次生成后固定，删文件才会换")
+def _():
+    import tempfile
+    from pathlib import Path
+    from z30fit import identity
+
+    with tempfile.TemporaryDirectory() as tmp:
+        p = Path(tmp) / "ptp_identity.json"
+        assert identity.read_existing(p) is None
+        assert not p.exists(), "只读接口不该创建文件"
+
+        first = identity.load_or_create(p)
+        second = identity.load_or_create(p)
+        assert first == second
+        assert len(bytes.fromhex(first["host_id"])) == 12
+        assert p.is_file()
+
+        p.write_text("{ 坏掉的 json", encoding="utf-8")
+        third = identity.load_or_create(p)
+        assert third["host_id"] != first["host_id"], "坏文件应重新生成身份"
+        assert identity.read_existing(p) == third
+
+
+@check("PTP/IP：自定义槽位与 USB 同编号 0xC9–0xD1，删槽在 Wi-Fi 下被拒绝")
+def _():
+    try:
+        import z30cam
+    except ImportError as exc:  # 没装 pyusb 的机器跳过，不把环境问题算成回归
+        raise SkipTest(f"缺 pyusb：{exc}")
+
+    from z30fit import ptpip
+
+    cam = ptpip.PtpIpCamera("127.0.0.1", 15740, bytes(12), "X")
+    assert cam.discover_slots() == list(range(0xC9, 0xD2))
+
+    mapping = z30cam._slot_map(cam, "wifi")
+    assert mapping["C1"] == 0xC9 and mapping["C9"] == 0xD1
+    assert z30cam._slot_map(cam, "usb") == z30cam.SLOTS
+    assert z30cam.slot_id("C9", mapping) == 0xD1
+
+    # 0xC9–0xCF 的 36 字节仅参数槽也是 C1–C7，不能被筛掉
+    assert len(mapping) == 9
+
+    try:
+        z30cam.slot_id("C9", {"C1": 0xD0})
+    except ValueError as exc:
+        assert "C9" in str(exc)
+    else:
+        raise AssertionError("映射里没有 C9 时应当报错，而不是退回硬编码")
+
+    assert z30cam.normalize_transport(None) == "usb"
+    assert z30cam.normalize_transport("Wi-Fi") == "wifi"
+    assert z30cam.delete_slot("C9", transport="wifi")["ok"] is False
+
+
+@check("Wi-Fi 持久会话：读/写复用同一连接，不中途关闭")
+def _():
+    try:
+        import z30cam
+    except ImportError as exc:
+        raise SkipTest(f"缺 pyusb：{exc}")
+
+    class FakeCam:
+        def __init__(self):
+            self.store = {0xD1: bytes(614)}
+            self.closed = 0
+            self.sock = object()  # 非 None 即“活着”
+
+        def discover_slots(self):
+            return list(range(0xC9, 0xD2))
+
+        def get_pict_ctrl(self, slot):
+            return self.store.get(slot, bytes(36))
+
+        def set_pict_ctrl(self, slot, payload):
+            self.store[slot] = payload
+
+        def get_device_info(self):
+            return {"model": "FAKE"}
+
+        def close(self):
+            self.closed += 1
+
+    fake = FakeCam()
+    opens: list[str] = []
+    orig = z30cam._open
+
+    def fake_open(transport="usb", timeout=8.0):
+        opens.append(transport)
+        return fake
+
+    z30cam._open = fake_open
+    try:
+        z30cam.close_session()
+        slots = z30cam.list_slots(transport="wifi")
+        assert len(slots) == 9
+
+        payload = bytes([0x5A]) * 614
+        res = z30cam.write_slot(payload, slot="C9", allow_overwrite=True, transport="wifi")
+        assert res["ok"], res
+        assert fake.store[0xD1] == payload
+
+        st = z30cam.session_status("wifi")
+        assert st["connected"], st
+        assert len(opens) == 1, f"应只开一次会话，实际开了 {opens}"
+        assert fake.closed == 0, "读/写之间不该关闭会话"
+
+        z30cam.close_session()
+        assert fake.closed == 1
+        assert not z30cam.session_status("wifi")["connected"]
+    finally:
+        z30cam._open = orig
+        z30cam.close_session()
+
+
+@check("PTP/IP：本机假相机读写往返（Init → OpenSession → 读写 → Close）")
+def _():
+    import socket
+    import struct
+    import threading
+    from z30fit import ptpip
+
+    def recv_exact(sock, n):
+        buf = b""
+        while len(buf) < n:
+            chunk = sock.recv(n - len(buf))
+            if not chunk:
+                raise ConnectionError("对端关闭")
+            buf += chunk
+        return buf
+
+    def recv_packet(sock):
+        total = struct.unpack("<I", recv_exact(sock, 4))[0]
+        return recv_exact(sock, total - 4)
+
+    def send_packet(sock, body):
+        sock.sendall(struct.pack("<I", len(body) + 4) + body)
+
+    def response(code, txn):
+        return struct.pack("<IHI", 7, code, txn)
+
+    class FakeCamera(threading.Thread):
+        def __init__(self):
+            super().__init__(daemon=True)
+            self.sock = socket.socket()
+            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            self.sock.bind(("127.0.0.1", 0))
+            self.sock.listen(1)
+            self.sock.settimeout(5)
+            self.port = self.sock.getsockname()[1]
+            self.payload = bytes(614)
+            self.error: Exception | None = None
+
+        def run(self):
+            conn = None
+            try:
+                conn, _ = self.sock.accept()
+                conn.settimeout(5)
+                init = recv_packet(conn)
+                assert struct.unpack_from("<I", init, 0)[0] == 1
+                assert len(init) == 8 + 12 + len(host_name.encode("utf-16-le")) + 2 + 4
+
+                ack = (
+                    struct.pack("<II", 2, 1)
+                    + bytes(range(16))
+                    + "Z30".encode("utf-16-le")
+                    + b"\x00\x00"
+                    + struct.pack("<I", 0x00010000)
+                )
+                send_packet(conn, ack)
+
+                while True:
+                    body = recv_packet(conn)
+                    ptype = struct.unpack_from("<I", body, 0)[0]
+                    assert ptype == 6, f"期望操作请求，收到类型 {ptype}"
+                    opcode = struct.unpack_from("<H", body, 8)[0]
+                    txn = struct.unpack_from("<I", body, 10)[0]
+
+                    if opcode == 0x1002:          # OpenSession
+                        send_packet(conn, response(0x2001, txn))
+                    elif opcode == 0x90CD:        # 写：StartData + EndData
+                        start = recv_packet(conn)
+                        end = recv_packet(conn)
+                        assert struct.unpack_from("<II", start, 0) == (9, txn)
+                        assert struct.unpack_from("<II", end, 0) == (12, txn)
+                        self.payload = end[8:]
+                        send_packet(conn, response(0x2001, txn))
+                    elif opcode == 0x90CC:        # 读：StartData + EndData + Response
+                        send_packet(conn, struct.pack("<IIQ", 9, txn, len(self.payload)))
+                        send_packet(conn, struct.pack("<II", 12, txn) + self.payload)
+                        send_packet(conn, response(0x2001, txn))
+                    elif opcode == 0x1003:        # CloseSession
+                        send_packet(conn, response(0x2001, txn))
+                        break
+                    else:
+                        send_packet(conn, response(0x2005, txn))
+            except Exception as exc:  # noqa: BLE001
+                self.error = exc
+            finally:
+                if conn is not None:
+                    conn.close()
+                self.sock.close()
+
+    server = FakeCamera()
+    host_id, host_name = ptpip.random_identity()
+    server.start()
+
+    with ptpip.PtpIpCamera.open(
+        host="127.0.0.1", port=server.port,
+        host_id=host_id, host_name=host_name,
+        timeout=2.0, retries=1, open_events=False,
+    ) as cam:
+        assert cam.camera_name == "Z30"
+        assert cam.camera_id == bytes(range(16)).hex()
+        assert cam.get_pict_ctrl(0xD0) == bytes(614)
+
+        new_payload = bytes([0x5A]) * 614
+        cam.set_pict_ctrl(0xD0, new_payload)
+        assert server.payload == new_payload, "写入没有按 EndData 载荷落到假相机"
+        assert cam.get_pict_ctrl(0xD0) == new_payload
+
+    server.join(2)
+    assert not server.is_alive(), "假相机没有正常收尾"
+    assert server.error is None, f"假相机异常：{server.error}"
+
+
 @check("参考图模式：曲线单调，且参考=典型场景时接近恒等")
 def _():
     from z30fit import refimage

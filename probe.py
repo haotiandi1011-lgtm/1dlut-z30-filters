@@ -83,10 +83,60 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--slots", nargs="*", default=None, help="要读的槽位，如 C1 C9（默认全部）")
     ap.add_argument("--compare", nargs=2, metavar=("A", "B"), help="对比两份 dump")
     ap.add_argument("--out", default=str(OUT), help="保存目录（默认 out/probe/）")
+    ap.add_argument("--transport", choices=("usb", "wifi"), default="usb",
+                    help="连接方式：usb（默认）或 wifi（相机热点）")
+    ap.add_argument("--host", default="192.168.1.1", help="Wi-Fi 下相机地址")
+    ap.add_argument("--port", type=int, default=15740, help="Wi-Fi 下 PTP/IP 端口")
     args = ap.parse_args(argv)
 
     if args.compare:
         return do_compare(Path(args.compare[0]), Path(args.compare[1]))
+
+    if args.list and args.transport == "wifi":
+        print("--list 只用于 USB 枚举；Wi-Fi 下请直接读槽位（去掉 --list）。")
+        return 2
+
+    outdir = Path(args.out)
+    outdir.mkdir(parents=True, exist_ok=True)
+
+    if args.transport == "wifi":
+        from z30fit import ptpip
+        from z30fit.identity import load_or_create
+
+        ident = load_or_create()
+        print(f"连接相机 Wi-Fi {args.host}:{args.port}"
+              f"（身份 {ident['host_name']} / {ident['host_id']}）…")
+        try:
+            cam = ptpip.PtpIpCamera.open(
+                host=args.host, port=args.port,
+                host_id=bytes.fromhex(ident["host_id"]), host_name=ident["host_name"],
+                verbose=True,
+            )
+        except ptpip.PtpIpError as exc:
+            print(f"× 连接相机 Wi-Fi 失败：{exc}")
+            return 3
+
+        try:
+            with cam:
+                found = cam.discover_slots()
+                if args.slots:
+                    pairs = []
+                    for name in args.slots:
+                        key = name.strip().upper()
+                        idx = int(key[1:]) if key.startswith("C") and key[1:].isdigit() else 0
+                        if not 1 <= idx <= len(found):
+                            print(f"[{name}] Wi-Fi 下没有这个槽位（只发现 {len(found)} 个）")
+                            continue
+                        pairs.append((f"C{idx}", found[idx - 1]))
+                else:
+                    pairs = [(f"C{i + 1}", sid) for i, sid in enumerate(found)]
+                if not pairs:
+                    print("× 没有可读的自定义槽位。确认相机停在「连接到计算机」。")
+                    return 1
+                return _dump(cam, pairs, outdir)
+        except ptpip.PtpIpError as exc:
+            print(f"× 读取槽位失败：{exc}")
+            return 3
 
     try:
         import z30ptp
@@ -112,41 +162,37 @@ def main(argv: list[str] | None = None) -> int:
         range(z30ptp.SLOT_FIRST, z30ptp.SLOT_FIRST + z30ptp.SLOT_COUNT)
     )
 
-    outdir = Path(args.out)
-    outdir.mkdir(parents=True, exist_ok=True)
-
     print("连接相机…")
     with z30ptp.PtpCamera.open() as cam:
+        return _dump(cam, [(z30ptp.slot_name(s), s) for s in slots], outdir)
+
+
+def _dump(cam, pairs: list[tuple[str, int]], outdir: Path) -> int:
+    print()
+    report: list[str] = ["# 相机槽位 dump", ""]
+    for name, slot in pairs:
+        try:
+            data = cam.get_pict_ctrl(slot)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[{name}] 读取失败：{type(exc).__name__}: {exc}")
+            report.append(f"## {name}（0x{slot:04X}）\n\n读取失败：{exc}\n")
+            continue
+
+        path = pl.save(outdir / f"slot_{name}.bin", data)
+        print(f"[{name}] 0x{slot:04X}  {len(data)} 字节  → {path.name}")
+        if len(data) < pl.PAYLOAD_SIZE:
+            print(f"       ⚠ 只有 {len(data)} 字节，不满 614，可能这个槽是空的")
+            report.append(f"## {name}（0x{slot:04X}）\n\n长度 {len(data)} 字节（不满 614，槽位可能是空的）\n")
+            continue
+
+        info = pl.describe_payload(data)
+        for line in info.splitlines():
+            print(f"       {line}")
+        report.append(f"## {name}（0x{slot:04X}）\n\n```\n{info}\n```\n")
         print()
-        report: list[str] = ["# 相机槽位 dump", ""]
-        for slot in slots:
-            name = z30ptp.slot_name(slot)
-            try:
-                data = cam.get_pict_ctrl(slot)
-            except z30ptp.PtpError as exc:
-                print(f"[{name}] 读取失败：{exc}")
-                report.append(f"## {name}（0x{slot:04X}）\n\n读取失败：{exc}\n")
-                continue
-            except Exception as exc:  # noqa: BLE001
-                print(f"[{name}] 读取异常：{type(exc).__name__}: {exc}")
-                continue
 
-            path = pl.save(outdir / f"slot_{name}.bin", data)
-            print(f"[{name}] 0x{slot:04X}  {len(data)} 字节  → {path.name}")
-            if len(data) < pl.PAYLOAD_SIZE:
-                print(f"       ⚠ 只有 {len(data)} 字节，不满 614，可能这个槽是空的")
-                report.append(f"## {name}（0x{slot:04X}）\n\n长度 {len(data)} 字节（不满 614，槽位可能是空的）\n")
-                continue
-
-            info = pl.describe_payload(data)
-            for line in info.splitlines():
-                print(f"       {line}")
-            report.append(f"## {name}（0x{slot:04X}）\n\n```\n{info}\n```\n")
-            print()
-
-        (outdir / "probe_report.md").write_text("\n".join(report), encoding="utf-8")
-        print(f"报告：{outdir / 'probe_report.md'}")
-
+    (outdir / "probe_report.md").write_text("\n".join(report), encoding="utf-8")
+    print(f"报告：{outdir / 'probe_report.md'}")
     print("\n下一步：把 out/probe/ 里的 bin 发我（或者直接说结果），我按真机字节改 Phase 2。")
     return 0
 

@@ -30,7 +30,7 @@ class UsbPtp private constructor(
     private val endpointIn: UsbEndpoint,
     private val endpointOut: UsbEndpoint,
     private val log: (String) -> Unit,
-) {
+) : CameraTransport {
 
     private var transactionId = 0
     private val timeoutMs = 5000
@@ -378,16 +378,16 @@ class UsbPtp private constructor(
     // -- 对外操作 -----------------------------------------------------------
 
     /** 0x90CC：读回某个槽位的原始载荷（只读，安全）。空槽位可能返回 0 字节或错误。 */
-    fun readSlot(slot: Int): ByteArray =
+    override fun readSlot(slot: Int): ByteArray =
         transaction(OP_GET_PICT_CTRL, intArrayOf(slot, 0), null)
 
     /** 0x90CD：把 614 字节载荷写进槽位。调用方必须先备份、先确认目标槽位。 */
-    fun writeSlot(slot: Int, payload: ByteArray) {
+    override fun writeSlot(slot: Int, payload: ByteArray) {
         require(payload.size == 614) { "载荷必须是 614 字节，实际 ${payload.size}" }
         transaction(OP_SET_PICT_CTRL, intArrayOf(slot, 0), payload)
     }
 
-    fun close() {
+    override fun close() {
         runCatching {
             // 收尾用短超时：相机没在听（或已经挂了）时，别把断开流程卡住 5 秒。
             send(TYPE_COMMAND, OP_CLOSE_SESSION, transactionId + 1, intArrayOf(), EMPTY, writeTimeout = 800)

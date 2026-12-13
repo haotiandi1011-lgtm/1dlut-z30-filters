@@ -4,16 +4,28 @@ import android.content.Context
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
 import com.z30tone.writer.core.Payload
+import com.z30tone.writer.core.Slots
 import com.z30tone.writer.data.BackupStore
+import com.z30tone.writer.data.PtpIdentityStore
 import java.io.File
 
 /**
  * 把「一次会话」封装成几个动作：连、读槽位、写槽位（含备份与读回校验）。
  * 所有方法都是阻塞的，调用方负责放到 IO 线程。
+ *
+ * USB 与 Wi‑Fi 只在「怎么连」和「槽位号怎么映射」上不同；
+ * 备份、覆盖守卫、写入、读回逐字节校验全部共用，不各写一份。
  */
 class CameraController(private val context: Context) {
 
-    private var ptp: UsbPtp? = null
+    private var ptp: CameraTransport? = null
+
+    /**
+     * Wi‑Fi 下 C1..C9 对应的实际槽位号；USB 下为 null（C1..C9 就是 0xC9..0xD1）。
+     * 界面始终只用逻辑槽位，由 [physical] 翻译。
+     */
+    private var slotIds: List<Int>? = null
+
     private val backups = BackupStore(context)
 
     val connected: Boolean get() = ptp != null
@@ -35,18 +47,55 @@ class CameraController(private val context: Context) {
                 throw second
             }
         }
+        slotIds = null
+    }
+
+    /**
+     * 连相机 Wi‑Fi。身份必须是「首次生成后固定」的那一份。
+     * 连上后立刻扫描自定义槽位，把 0xD0 起的实际编号映射成 C1..C9。
+     */
+    fun connectWifi(
+        identity: PtpIdentityStore.Identity,
+        host: String = PtpIpProtocol.DEFAULT_HOST,
+        port: Int = PtpIpProtocol.DEFAULT_PORT,
+        log: (String) -> Unit = {},
+    ) {
+        disconnect()
+        val client = PtpIpClient(identity.hostId, identity.hostName, log)
+        try {
+            client.connect(host, port)
+            val name = client.handshake()
+            log("相机：$name")
+            client.openSession()
+            val ids = client.slotIds()
+            ptp = client
+            slotIds = ids
+        } catch (e: Exception) {
+            runCatching { client.close() }
+            throw e
+        }
     }
 
     fun disconnect() {
         runCatching { ptp?.close() }
         ptp = null
+        slotIds = null
     }
 
-    private fun camera(): UsbPtp = ptp ?: throw PtpException("还没连上相机")
+    private fun camera(): CameraTransport = ptp ?: throw PtpException("还没连上相机")
+
+    /** 逻辑槽位（0xC9..0xD1）→ 本次连接的实际槽位。 */
+    private fun physical(slot: Int): Int {
+        val map = slotIds ?: return slot
+        val index = slot - Slots.FIRST
+        return map.getOrNull(index) ?: throw PtpException(
+            "Wi-Fi 下没有 ${Slots.label(slot)} 这个槽位（只发现 ${map.size} 个自定义槽）"
+        )
+    }
 
     /** 读一个槽位。空槽位可能返回 0 字节或报错，两种都按「空」处理。 */
     fun readSlot(slot: Int): ByteArray? {
-        val raw = camera().readSlot(slot)
+        val raw = camera().readSlot(physical(slot))
         return raw.takeIf { it.isNotEmpty() }
     }
 
@@ -67,12 +116,14 @@ class CameraController(private val context: Context) {
      */
     fun write(slot: Int, payload: ByteArray, hadContent: Boolean): WriteOutcome {
         val camera = camera()
+        val sid = physical(slot)
 
         var backup: File? = null
         var backupFailed = false
         try {
-            val existing = camera.readSlot(slot)
+            val existing = camera.readSlot(sid)
             if (existing.isNotEmpty()) {
+                // 备份按逻辑槽位记，这样 USB / Wi-Fi 之间切换后还能找到同一份。
                 backup = backups.save(slot, existing)
             }
         } catch (e: Exception) {
@@ -80,9 +131,9 @@ class CameraController(private val context: Context) {
             backupFailed = hadContent
         }
 
-        camera.writeSlot(slot, payload)
+        camera.writeSlot(sid, payload)
 
-        val readback = camera.readSlot(slot)
+        val readback = camera.readSlot(sid)
         return WriteOutcome(
             slot = slot,
             written = payload.size,

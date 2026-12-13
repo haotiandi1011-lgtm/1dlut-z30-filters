@@ -16,8 +16,11 @@ import com.z30tone.writer.core.fit.PhotoLoader
 import com.z30tone.writer.data.BackupStore
 import com.z30tone.writer.data.BuiltinPreset
 import com.z30tone.writer.data.BuiltinPresetStore
+import com.z30tone.writer.data.PtpIdentityStore
 import com.z30tone.writer.data.RecipeStore
+import com.z30tone.writer.usb.CameraChannel
 import com.z30tone.writer.usb.CameraController
+import com.z30tone.writer.usb.PtpIpProtocol
 import com.z30tone.writer.usb.UsbHub
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -84,6 +87,9 @@ data class FitUi(
 data class UiState(
     val cameraPresent: Boolean = false,
     val connected: Boolean = false,
+    val channel: CameraChannel = CameraChannel.USB,
+    val wifiHost: String = PtpIpProtocol.DEFAULT_HOST,
+    val wifiIdentity: String = "",
     val permissionGranted: Boolean = false,
     val busy: Boolean = false,
     val busyText: String = "",
@@ -129,12 +135,17 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val recipes = RecipeStore(application)
     private val backups = BackupStore(application)
     private val builtinStore = BuiltinPresetStore(application)
+    private val ptpIdentity = PtpIdentityStore(application)
 
     private val _state = MutableStateFlow(UiState())
     val state: StateFlow<UiState> = _state.asStateFlow()
 
     init {
         log("Z30 写入端已就绪")
+        ptpIdentity.peek()?.let { identity ->
+            _state.update { it.copy(wifiIdentity = identity.hostName) }
+            log("Wi-Fi 身份：${identity.hostName}（已固定，换身份需要在相机上新建配置文件）")
+        }
         refreshRecipes()
         refreshBackups()
         observeUsb()
@@ -150,18 +161,25 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     UsbHub.Event.ATTACHED -> {
                         _state.update { it.copy(cameraPresent = true) }
                         log("检测到相机接入")
-                        prepareConnection()
+                        if (_state.value.channel == CameraChannel.USB) {
+                            prepareConnection()
+                        } else {
+                            log("当前是 Wi-Fi 模式，没有自动切到 USB")
+                        }
                     }
 
                     UsbHub.Event.DETACHED -> {
-                        camera.disconnect()
-                        _state.update { it.copy(cameraPresent = false, connected = false, slots = emptyList()) }
-                        log("相机已断开")
+                        _state.update { it.copy(cameraPresent = false) }
+                        if (_state.value.channel == CameraChannel.USB) {
+                            camera.disconnect()
+                            _state.update { it.copy(connected = false, slots = emptyList()) }
+                            log("相机已断开")
+                        }
                     }
 
                     UsbHub.Event.PERMISSION_GRANTED -> {
                         log("USB 权限已授予")
-                        connect()
+                        if (_state.value.channel == CameraChannel.USB) connect()
                     }
 
                     UsbHub.Event.PERMISSION_DENIED -> {
@@ -178,10 +196,18 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val granted = hub.manager.hasPermission(device)
         _state.update { it.copy(cameraPresent = true, permissionGranted = granted) }
         log("插上相机：${device.productName ?: "Nikon Z30"}")
+        if (_state.value.channel == CameraChannel.WIFI) {
+            log("当前是 Wi-Fi 模式，没有自动切到 USB")
+            return
+        }
         if (granted) connect() else hub.requestPermission(device)
     }
 
     fun onResume() {
+        if (_state.value.channel == CameraChannel.WIFI) {
+            refreshBackups()
+            return
+        }
         hub.refresh()
         val device = hub.findCamera()
         _state.update {
@@ -206,7 +232,32 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun setChannel(channel: CameraChannel) {
+        if (channel == _state.value.channel || _state.value.busy) return
+        camera.disconnect()
+        _state.update {
+            it.copy(
+                channel = channel,
+                connected = false,
+                slots = emptyList(),
+                permissionGranted = channel == CameraChannel.WIFI,
+            )
+        }
+        log(if (channel == CameraChannel.WIFI) "连接方式：Wi-Fi（相机热点）" else "连接方式：USB")
+        // 切换后自动试一次；失败就停在未连接，用户可再点。
+        if (channel == CameraChannel.WIFI) {
+            connectWifi()
+        } else if (hub.findCamera() != null) {
+            connect()
+        }
+    }
+
     fun connect() {
+        if (_state.value.channel == CameraChannel.WIFI) {
+            connectWifi()
+            return
+        }
+
         val device = hub.findCamera()
         if (device == null) {
             log("没找到 Z30：检查相机是否开机、USB 模式是否为 MTP/PTP")
@@ -222,6 +273,32 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             withContext(Dispatchers.IO) { camera.connect(hub.manager, device, ::log) }
             _state.update { it.copy(connected = true, permissionGranted = true) }
             log("已连接：${device.productName ?: "Nikon Z30"}")
+            doReadSlots()
+            log("槽位已读取")
+        }
+    }
+
+    /**
+     * 连相机 Wi-Fi。身份首次生成后固定，不能每次连接都换——
+     * 相机的一条网络配置文件只认第一个连上它的主机。
+     */
+    fun connectWifi() {
+        val identity = runCatching { ptpIdentity.loadOrCreate() }.getOrElse { e ->
+            val text = "读取 Wi-Fi 身份失败：${e.message ?: e.javaClass.simpleName}"
+            log(text)
+            _state.update { it.copy(message = text) }
+            return
+        }
+        _state.update {
+            it.copy(wifiIdentity = identity.hostName, wifiHost = PtpIpProtocol.DEFAULT_HOST)
+        }
+
+        runTask("连接相机 Wi-Fi") {
+            withContext(Dispatchers.IO) {
+                camera.connectWifi(identity, PtpIpProtocol.DEFAULT_HOST, PtpIpProtocol.DEFAULT_PORT, ::log)
+            }
+            _state.update { it.copy(connected = true, permissionGranted = true) }
+            log("已通过 Wi-Fi 连接（身份 ${identity.hostName}）")
             doReadSlots()
             log("槽位已读取")
         }
@@ -598,6 +675,29 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
      * 这里只恢复连接，**不重发任何载荷**——重写永远由用户亲手再点一次「写入」。
      */
     private suspend fun recoverSession() {
+        if (_state.value.channel == CameraChannel.WIFI) {
+            withContext(Dispatchers.IO) {
+                camera.disconnect()
+                runCatching {
+                    val identity = ptpIdentity.loadOrCreate()
+                    camera.connectWifi(
+                        identity,
+                        PtpIpProtocol.DEFAULT_HOST,
+                        PtpIpProtocol.DEFAULT_PORT,
+                        ::log,
+                    )
+                }.onFailure { t -> log("重新握手失败：${t.message}") }
+            }
+            if (camera.connected) {
+                log("已重新握手，可以直接再点一次「写入」")
+                runCatching { doReadSlots() }
+            } else {
+                _state.update { it.copy(connected = false, slots = emptyList()) }
+                log("请确认手机仍连着相机热点、相机停在「连接到计算机」，再点「连接 Wi-Fi」")
+            }
+            return
+        }
+
         withContext(Dispatchers.IO) {
             camera.disconnect()
             val device = hub.findCamera()

@@ -47,6 +47,8 @@ PREVIEW_CACHE: dict[str, str] = {}
 LOCK = threading.Lock()
 MAX_UPLOAD = 90 * 1024 * 1024   # NEF 单张能到 30–50 MB，给够
 SERVER_PORT = 8765
+# 用来区分「浏览器还在跑旧页面 / 旧服务进程」：/api/env 里会带这个值
+BUILD = "2026-12-13-wifi-persist-2"
 
 
 def _resolve_src(src: str) -> Path | None:
@@ -104,6 +106,8 @@ def _file(handler: BaseHTTPRequestHandler, path: Path) -> None:
     handler.send_response(200)
     handler.send_header("Content-Type", ctype)
     handler.send_header("Content-Length", str(len(data)))
+    # 前端改版后，浏览器不能拿旧 index.html 继续跑（否则会出现“相机掉了还显示已连接”）
+    handler.send_header("Cache-Control", "no-store, max-age=0")
     handler.end_headers()
     handler.wfile.write(data)
 
@@ -609,13 +613,23 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     import z30cam
 
-                    return _json(self, {"ok": True, "slots": z30cam.list_slots()})
+                    transport = q.get("transport", ["usb"])[0]
+                    return _json(self, {
+                        "ok": True,
+                        "transport": z30cam.normalize_transport(transport),
+                        "slots": z30cam.list_slots(transport=transport),
+                    })
                 except ImportError as exc:
                     return _json(self, {
                         "ok": False, "reason": "missing_deps", "slots": [],
                         "message": f"缺少依赖：{exc}",
                         "hint": "命令行执行：python -m pip install pyusb libusb-package",
                     })
+            if path == "/api/status":
+                import z30cam
+
+                transport = q.get("transport", ["usb"])[0]
+                return _json(self, {"ok": True, **z30cam.session_status(transport)})
             if path == "/api/backups":
                 import z30cam
 
@@ -754,12 +768,25 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/env":
                 from z30fit import paths
 
+                transport = q.get("transport", ["usb"])[0]
+                try:
+                    import z30cam
+
+                    channel = z30cam.channel_info(transport)
+                    transports = list(z30cam.TRANSPORTS)
+                except Exception:  # noqa: BLE001 - 缺 pyusb 时仍要能看数据目录
+                    channel = {"transport": transport}
+                    transports = ["usb", "wifi"]
+
                 return _json(self, {
                     "ok": True,
+                    "build": BUILD,
                     "data_dir": str(paths.data_root()),
                     "portable": paths.is_portable(),
                     "frozen": paths.FROZEN,
                     "app_dir": str(paths.exe_dir()),
+                    "channel": channel,
+                    "transports": transports,
                 })
             if path == "/api/session":
                 token = q.get("token", [""])[0]
@@ -867,6 +894,7 @@ class Handler(BaseHTTPRequestHandler):
                 slot = q.get("slot", ["C9"])[0]
                 name = safe_name(q.get("name", [""])[0])
                 overwrite = q.get("overwrite", ["0"])[0] == "1"
+                transport = q.get("transport", ["usb"])[0]
 
                 with LOCK:
                     sess = SESSIONS.get(token)
@@ -913,7 +941,9 @@ class Handler(BaseHTTPRequestHandler):
                     family=0x05,
                     params=params or None,
                 )
-                res = z30cam.write_slot(payload, slot=slot, allow_overwrite=overwrite)
+                res = z30cam.write_slot(
+                    payload, slot=slot, allow_overwrite=overwrite, transport=transport
+                )
                 res["slot"] = slot
                 return _json(self, res)
 
@@ -921,13 +951,32 @@ class Handler(BaseHTTPRequestHandler):
                 import z30cam
 
                 slot = q.get("slot", ["C9"])[0]
-                return _json(self, z30cam.rollback(slot=slot))
+                transport = q.get("transport", ["usb"])[0]
+                return _json(self, z30cam.rollback(slot=slot, transport=transport))
 
             if path == "/api/delete":
                 import z30cam
 
                 slot = q.get("slot", ["C9"])[0]
-                return _json(self, z30cam.delete_slot(slot=slot))
+                transport = q.get("transport", ["usb"])[0]
+                return _json(self, z30cam.delete_slot(slot=slot, transport=transport))
+
+            if path == "/api/connect":
+                import z30cam
+
+                transport = q.get("transport", ["wifi"])[0]
+                info = z30cam.connect_session(transport)
+                return _json(self, {
+                    "ok": True,
+                    "channel": info,
+                    "slots": z30cam.list_slots(transport=transport),
+                })
+
+            if path == "/api/disconnect":
+                import z30cam
+
+                z30cam.close_session()
+                return _json(self, {"ok": True, "message": "已断开相机会话"})
 
             self.send_error(404)
         except Exception as exc:  # noqa: BLE001
@@ -964,6 +1013,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     url = f"http://127.0.0.1:{port}/"
     print("Z30 影调工具")
+    print(f"  版本：{BUILD}")
     print(f"  地址：{url}")
     print(f"  Python：{sys.executable}")
     try:

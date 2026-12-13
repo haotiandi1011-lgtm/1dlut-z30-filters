@@ -24,6 +24,10 @@
   .pill.on{background:#ecfdf5;color:var(--ok)}
   .pill.off{background:#fef2f2;color:var(--bad)}
   .dot{width:7px;height:7px;border-radius:50%;background:currentColor}
+  header .hright{margin-left:auto;display:flex;align-items:center;gap:8px}
+  header .hright .pill{margin-left:0}
+  header select#chan{width:auto;padding:5px 9px;font-size:12.5px;border-radius:999px;
+    background:#fff;border:1px solid var(--line);color:#374151}
 
   main{display:grid;grid-template-columns:322px minmax(0,1fr);gap:16px;
     padding:16px 20px 100px;max-width:1560px;margin:0 auto;align-items:start}
@@ -260,7 +264,13 @@
 <header>
   <h1>Z30 影调工具</h1>
   <span class="sub">把影调参考写进机身 C1–C9 · 左边选，右边看</span>
-  <span class="pill" id="campill"><i class="dot"></i><span>检测相机…</span></span>
+  <div class="hright">
+    <select id="chan" title="相机连接方式（USB 数据线 / 相机 Wi-Fi 热点）">
+      <option value="usb">USB</option>
+      <option value="wifi">Wi-Fi</option>
+    </select>
+    <span class="pill" id="campill"><i class="dot"></i><span>检测相机…</span></span>
+  </div>
 </header>
 
 <main>
@@ -348,6 +358,7 @@
   </div>
   <button class="btn-primary" id="writebtn" disabled>写入 C9</button>
   <button id="rollbackbtn" title="把选中槽位恢复到最近一次写入前的状态">回滚</button>
+  <button id="discbtn" style="display:none" title="断开 Wi-Fi 相机会话">断开相机</button>
   <span class="small muted" id="footinfo"></span>
 </footer>
 
@@ -391,6 +402,7 @@
 
 <script>
 const S = { src:null, target:null, record:null, slot:'C9', slots:[], scene:'scene',
+            chan:(()=>{ try{ return localStorage.getItem('z30.chan')==='wifi' ? 'wifi' : 'usb'; }catch(e){ return 'usb'; } })(),
             presets:[], presetId:null, photo:null, photoCache:{},
             photoLabel:'', photoMeta:'',
             manage:false, sel:new Set(), presetData:{presets:[], hidden:[], trash:[]},
@@ -1438,8 +1450,10 @@ function renderSlotPlaceholders(){
 }
 
 async function refreshSlots(){
+  const chan = S.chan;
+  const chanName = chan==='wifi' ? 'Wi-Fi' : 'USB';
   let d;
-  try{ d = await api('/api/slots'); }catch(e){
+  try{ d = await api('/api/slots?transport='+encodeURIComponent(chan)); }catch(e){
     renderSlotPlaceholders();
     setCamState('off', '服务无响应');
     return;
@@ -1450,6 +1464,7 @@ async function refreshSlots(){
     setCamState('off', d.reason === 'missing_deps' ? '缺少 pyusb' : '相机不可用');
     $('#footinfo').textContent = d.message || '';
     if(d.hint) $('#footinfo').title = d.hint;
+    const disc = $('#discbtn'); if(disc) disc.style.display = 'none';
     return;
   }
   S.slots = d.slots||[];
@@ -1462,13 +1477,20 @@ async function refreshSlots(){
     el.title = `${s.slot} · ${s.label}${s.name?' · '+s.name:''}`;
     const st = s.state==='full' ? (s.name||'有内容').slice(0,5)
              : s.state==='params' ? '参数'
-             : s.state==='empty' ? '空' : offline?'—':'?';
+             : s.state==='empty' ? '空'
+             : s.state==='missing' ? '无'
+             : offline?'—':'?';
     el.innerHTML = `<span class="sn">${s.slot}</span><span class="st">${esc(st)}</span>`;
     el.onclick = ()=>{ S.slot = s.slot; [...box.children].forEach(c=>c.classList.remove('sel')); el.classList.add('sel'); updateFoot(); };
     box.appendChild(el);
   });
-  setCamState(offline ? 'off' : 'on', offline ? '相机未连接' : '相机已连接');
+  setCamState(offline ? 'off' : 'on', offline ? `${chanName} 相机未连接` : `${chanName} 相机已连接`);
   updateFoot();
+  const disc = $('#discbtn');
+  if(disc) disc.style.display = (chan === 'wifi' && !offline) ? '' : 'none';
+  if(offline && chan==='wifi'){
+    $('#footinfo').textContent = '确认电脑已连相机热点（192.168.1.1），相机停在「连接到计算机」';
+  }
 }
 
 function setCamState(state, text){
@@ -1546,7 +1568,7 @@ async function doWrite(name){
   const btn = $('#writebtn');
   btn.disabled = true; btn.innerHTML = '<span class="spin"></span> 写入中…';
   try{
-    const q = new URLSearchParams({token:S.record.token, slot:S.slot, name, overwrite:'1'});
+    const q = new URLSearchParams({token:S.record.token, slot:S.slot, name, overwrite:'1', transport:S.chan});
     if($('#puse').checked){
       q.set('params', JSON.stringify({
         sharp: parseFloat($('#psharp').value) || 0,
@@ -1565,10 +1587,20 @@ async function doWrite(name){
 }
 
 $('#rollbackbtn').onclick = async ()=>{
-  if(!confirm(`把 ${S.slot} 恢复到最近一次写入前的状态？`)) return;
-  const d = await api('/api/rollback?slot='+S.slot, {method:'POST'});
+  if(!confirm(`把 ${S.slot} 恢复到最近一次写入前的状态？（当前 ${S.chan==='wifi'?'Wi-Fi':'USB'} 连接）`)) return;
+  const d = await api('/api/rollback?slot='+S.slot+'&transport='+encodeURIComponent(S.chan), {method:'POST'});
   toast(d.message, d.ok?'ok':'err');
   await refreshSlots();
+};
+
+$('#discbtn').onclick = async ()=>{
+  await api('/api/disconnect', {method:'POST'});
+  S.slots = [];
+  renderSlotPlaceholders();
+  setCamState('off', '已断开');
+  $('#discbtn').style.display = 'none';
+  $('#footinfo').textContent = 'Wi-Fi 相机会话已断开';
+  toast('已断开相机', 'ok');
 };
 
 $('#zoom').onclick = ()=> $('#zoom').classList.remove('show');
@@ -1580,9 +1612,57 @@ updateModeHint();
 EMPTY_STUDIO_HTML = $('#studio').innerHTML;
 loadSamples();
 loadPresets().then(restoreUiState);
+$('#chan').value = S.chan;
+let slotTimer = null;
+let statusTimer = null;
+function scheduleSlots(){
+  if(slotTimer) clearInterval(slotTimer);
+  slotTimer = null;
+  // Wi-Fi 下会话是持久保持的，不靠轮询读槽位来续命；USB 保持原来的 60 秒轮询。
+  if(S.chan === 'usb') slotTimer = setInterval(refreshSlots, 60000);
+}
+async function checkWifiStatus(){
+  if(S.chan !== 'wifi') return;
+  let d;
+  try{
+    d = await api('/api/status?transport=wifi');
+  }catch(e){
+    // 连本地服务都请求不到：黑窗口被关/进程没了。不能继续显示「已连接」。
+    setCamState('off', '服务无响应');
+    const disc = $('#discbtn'); if(disc) disc.style.display = 'none';
+    S.slots = [];
+    renderSlotPlaceholders();
+    $('#footinfo').textContent = '本地服务无响应：启动器窗口是不是被关了？重新双击 启动.cmd';
+    return;
+  }
+  if(!d.connected){
+    setCamState('off', 'Wi-Fi 相机未连接');
+    const disc = $('#discbtn'); if(disc) disc.style.display = 'none';
+    S.slots = [];
+    renderSlotPlaceholders();
+    $('#footinfo').textContent = 'Wi-Fi 相机会话已断开：相机可能已退出「连接到计算机」';
+  }
+}
+function scheduleStatus(){
+  if(statusTimer) clearInterval(statusTimer);
+  statusTimer = null;
+  if(S.chan === 'wifi') statusTimer = setInterval(checkWifiStatus, 10000);
+}
+$('#chan').onchange = e=>{
+  S.chan = e.target.value === 'wifi' ? 'wifi' : 'usb';
+  try{ localStorage.setItem('z30.chan', S.chan); }catch(err){}
+  if(S.chan === 'usb'){ fetch('/api/disconnect', {method:'POST'}).catch(()=>{}); }
+  toast(S.chan === 'wifi'
+    ? 'Wi-Fi 模式：会话会保持到写入完成；相机屏幕可能显示配对/寻找，不要开 WTU'
+    : 'USB 模式：相机用数据线连接', '');
+  scheduleSlots();
+  scheduleStatus();
+  refreshSlots();
+};
 renderSlotPlaceholders();
 refreshSlots();
-setInterval(refreshSlots, 60000);
+scheduleSlots();
+scheduleStatus();
 
 // 深度链接：?src=sample:xxx.cube&auto=1&preset=fl25-cool-mute&open=0
 (() => {
