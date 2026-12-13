@@ -1,7 +1,7 @@
 {
   "name": "z30tone-setup",
-  "version": "0.2.1",
-  "description": "Z30 影调工具的一站式安装与配置技能（通用 Agent Skill）：下载启动、Zadig 驱动、安卓连接、首次写入与报错排查，装上即用",
+  "version": "0.2.2",
+  "description": "Z30 影调工具的一站式安装与配置技能（通用 Agent Skill）：Windows/安卓 USB 与相机 Wi-Fi（AP/PTP/IP）写入、Zadig 驱动、首次写入、WTU/Init_Fail/0x201D 排查，装上即用",
   "license": "MIT",
   "type": "module",
   "bin": {
@@ -20,6 +20,8 @@
     "z30",
     "picture-control",
     "ptp",
+    "ptpip",
+    "wifi",
     "lut",
     "photography"
   ],
