@@ -22,6 +22,8 @@ try:
 except ImportError as exc:  # pragma: no cover - 环境缺依赖时给出可执行提示
     raise ImportError("缺少 pyusb，先执行： python -m pip install pyusb") from exc
 
+from z30fit.errors import CameraError
+
 VID = 0x04B0  # Nikon
 PID = 0x0452  # Z30（MTP/PTP 模式）
 
@@ -81,13 +83,12 @@ def _backend():
 BACKEND = _backend()
 
 
-class PtpError(RuntimeError):
+class PtpError(CameraError):
     """相机返回了错误响应码。"""
 
     def __init__(self, code: int, context: str = ""):
-        self.code = code
         msg = RC_ERRORS.get(code, "未知错误码")
-        super().__init__(f"相机返回 0x{code:04X}：{msg}" + (f"（{context}）" if context else ""))
+        super().__init__(f"相机返回 0x{code:04X}：{msg}" + (f"（{context}）" if context else ""), code)
 
 
 class CameraNotFound(RuntimeError):

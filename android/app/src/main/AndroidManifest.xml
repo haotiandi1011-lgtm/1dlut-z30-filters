@@ -1,14 +1,18 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <!-- 只做 USB 主机通信，不联网、不读相册、不需要任何运行时权限。 -->
+    <!-- USB 主机通信；Wi-Fi 直连相机热点用的是局域网 TCP 15740，需要 INTERNET。
+         普通权限，安装即授予；不访问互联网、不读相册。 -->
+    <uses-permission android:name="android.permission.INTERNET" />
     <uses-feature android:name="android.hardware.usb.host" android:required="true" />
 
-    <!-- largeHeap：导出成品 PNG 要按原始分辨率解码照片（20MP ≈ 80MB 位图） -->
+    <!-- largeHeap：导出成品 PNG 要按原始分辨率解码照片（20MP ≈ 80MB 位图）。
+         usesCleartextTraffic：相机热点是 192.168.1.1 的明文 PTP/IP，targetSdk 28+ 默认会拦。 -->
     <application
         android:name=".Z30App"
         android:allowBackup="true"
         android:largeHeap="true"
+        android:usesCleartextTraffic="true"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
         android:supportsRtl="true"

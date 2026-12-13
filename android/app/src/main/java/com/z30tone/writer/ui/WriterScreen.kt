@@ -41,6 +41,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -89,6 +90,7 @@ import com.z30tone.writer.core.Slots
 import com.z30tone.writer.data.BackupStore
 import com.z30tone.writer.data.BuiltinPreset
 import com.z30tone.writer.data.RecipeStore
+import com.z30tone.writer.usb.CameraChannel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -215,6 +217,7 @@ fun WriterScreen(viewModel: AppViewModel) {
                     onDisconnect = viewModel::disconnect,
                     onRefresh = viewModel::readSlots,
                     onBackups = { showBackups = true },
+                    onChannel = viewModel::setChannel,
                 )
             }
             item {
@@ -311,16 +314,46 @@ private fun DeviceCard(
     onDisconnect: () -> Unit,
     onRefresh: () -> Unit,
     onBackups: () -> Unit,
+    onChannel: (CameraChannel) -> Unit,
 ) {
     Section(
         title = "相机",
-        subtitle = if (state.connected) "USB 已连通，可以读写槽位" else "USB 连接相机后会自动识别",
+        subtitle = when {
+            state.connected && state.channel == CameraChannel.WIFI ->
+                "Wi-Fi 已连通（${state.wifiHost}），可以读写槽位"
+            state.connected -> "USB 已连通，可以读写槽位"
+            state.channel == CameraChannel.WIFI -> "手机连相机热点后，在这里连接"
+            else -> "USB 连接相机后会自动识别"
+        },
         trailing = {
             TextButton(onClick = onBackups, enabled = !state.busy) {
                 Text("备份 ${state.backups.size}")
             }
         },
     ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            FilterChip(
+                selected = state.channel == CameraChannel.USB,
+                onClick = { onChannel(CameraChannel.USB) },
+                enabled = !state.busy,
+                label = { Text("USB") },
+            )
+            FilterChip(
+                selected = state.channel == CameraChannel.WIFI,
+                onClick = { onChannel(CameraChannel.WIFI) },
+                enabled = !state.busy,
+                label = { Text("Wi-Fi") },
+            )
+            Text(
+                text = "连接方式",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -346,9 +379,27 @@ private fun DeviceCard(
                 OutlinedButton(onClick = onRefresh, enabled = !state.busy) { Text("刷新槽位") }
             } else {
                 Button(onClick = onConnect, enabled = !state.busy) {
-                    Text(if (state.cameraPresent) "重试连接" else "连接相机")
+                    Text(
+                        when {
+                            state.channel == CameraChannel.WIFI -> "连接 Wi-Fi"
+                            state.cameraPresent -> "重试连接"
+                            else -> "连接相机"
+                        }
+                    )
                 }
             }
+        }
+
+        if (state.channel == CameraChannel.WIFI) {
+            Text(
+                text = if (state.wifiIdentity.isBlank()) {
+                    "本机身份：首次连接时生成并固定"
+                } else {
+                    "本机身份：${state.wifiIdentity}（固定不变，换身份需要在相机上新建配置文件）"
+                },
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
     }
 }
@@ -356,12 +407,15 @@ private fun DeviceCard(
 @Composable
 private fun statusColor(state: UiState): Color = when {
     state.connected -> MaterialTheme.colorScheme.primary
+    state.channel == CameraChannel.WIFI -> MaterialTheme.colorScheme.outline
     state.cameraPresent -> MaterialTheme.colorScheme.secondary
     else -> MaterialTheme.colorScheme.outline
 }
 
 private fun statusTitle(state: UiState): String = when {
+    state.connected && state.channel == CameraChannel.WIFI -> "Nikon Z30 已连接（Wi-Fi）"
     state.connected -> "Nikon Z30 已连接"
+    state.channel == CameraChannel.WIFI -> "未连接相机 Wi-Fi"
     state.cameraPresent && state.permissionGranted -> "已检测到相机，但没连上"
     state.cameraPresent -> "已检测到相机，等待 USB 授权"
     else -> "未连接"
@@ -370,6 +424,8 @@ private fun statusTitle(state: UiState): String = when {
 private fun statusHint(state: UiState): String = when {
     state.busy -> state.busyText.ifEmpty { "处理中…" }
     state.connected -> "读 C1–C9、写目标槽位、写后逐字节校验"
+    state.channel == CameraChannel.WIFI ->
+        "手机 Wi-Fi 连相机热点 → 相机停在「连接到计算机」→ 点「连接 Wi-Fi」"
     state.cameraPresent && state.permissionGranted -> "点「重试连接」；卡在哪一步看下方运行日志"
     state.cameraPresent -> "系统弹窗里点「允许」即可"
     else -> "相机开机 → USB 模式设为 MTP/PTP → 插上数据线"

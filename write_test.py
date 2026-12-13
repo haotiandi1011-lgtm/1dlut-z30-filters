@@ -6,9 +6,10 @@
     python write_test.py --dry-run
     python write_test.py --commit
     python write_test.py --commit --curve out/punch_s_1d/lut_segment.bin --name TEST-S
+    python write_test.py --commit --transport wifi      # 相机热点，PTP/IP
 
 安全设计：
-  · 只写 C9（0x00D1），不遍历、不自动重试
+  · 只写 C9（USB 是 0x00D1；Wi-Fi 下按扫描结果映射，不硬编码）
   · 写前必须确认 C9 是全零空槽（--force 可跳过）
   · 写前先把原内容存到 out/write/backup_C9_*.bin
   · 写完立刻读回逐字节比对，不一致就报错不做任何补救动作
@@ -24,10 +25,11 @@ from pathlib import Path
 import numpy as np
 
 from z30fit import payload as pl
+from z30fit import ptpip
 
 ROOT = Path(__file__).parent
 OUT = ROOT / "out" / "write"
-TARGET_SLOT = 0x00D1  # C9
+TARGET_SLOT = 0x00D1  # USB 下的 C9
 TARGET_NAME = "C9"
 
 
@@ -64,6 +66,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--name", default="TEST-ID", help="写进机身的名称（≤19 字符 ASCII）")
     ap.add_argument("--family", type=lambda s: int(s, 0), default=0x05, help="族标记，默认 0x05")
     ap.add_argument("--force", action="store_true", help="即使 C9 不是空槽也写")
+    ap.add_argument("--transport", choices=("usb", "wifi"), default="usb",
+                    help="连接方式：usb（默认）或 wifi（相机热点）")
+    ap.add_argument("--host", default=ptpip.DEFAULT_HOST, help="Wi-Fi 下相机地址")
+    ap.add_argument("--port", type=int, default=ptpip.DEFAULT_PORT, help="Wi-Fi 下 PTP/IP 端口")
     args = ap.parse_args(argv)
 
     if not args.dry_run and not args.commit:
@@ -88,48 +94,91 @@ def main(argv: list[str] | None = None) -> int:
         print("（dry-run，未连接相机）")
         return 0
 
-    import z30ptp
+    from z30fit.errors import CameraError
+
+    errors = (CameraError,)
+
+    if args.transport == "wifi":
+        from z30fit.identity import load_or_create
+
+        ident = load_or_create()
+        print(f"连接相机 Wi-Fi {args.host}:{args.port}"
+              f"（身份 {ident['host_name']} / {ident['host_id']}）…")
+        try:
+            cam = ptpip.PtpIpCamera.open(
+                host=args.host, port=args.port,
+                host_id=bytes.fromhex(ident["host_id"]), host_name=ident["host_name"],
+                verbose=True,
+            )
+        except ptpip.PtpIpError as exc:
+            print(f"× 连接相机 Wi-Fi 失败：{exc}")
+            return 3
+        try:
+            with cam:
+                found = cam.discover_slots()
+                if len(found) < 9:
+                    print(f"× Wi-Fi 下只发现 {len(found)} 个自定义槽位（{['0x%02X' % s for s in found]}），")
+                    print("  没有第 9 个，无法按 C9 试写。请先在相机上确认 C1–C9 都存在。")
+                    return 3
+                target_slot = found[8]
+                print(f"  C9 → 相机槽位 0x{target_slot:02X}")
+                return _commit(cam, target_slot, data, errors, args.force)
+        except ptpip.PtpIpError as exc:
+            print(f"× 读取槽位失败：{exc}")
+            return 3
 
     print(f"连接相机，准备写 {TARGET_NAME}…")
-    with z30ptp.PtpCamera.open() as cam:
-        # 1) 备份
-        try:
-            original = cam.get_pict_ctrl(TARGET_SLOT)
-        except z30ptp.PtpError as exc:
-            print(f"× 读备份失败：{exc}")
-            return 3
-        stamp = time.strftime("%H%M%S")
-        bak = pl.save(OUT / f"backup_{TARGET_NAME}_{stamp}.bin", original)
-        empty = all(b == 0 for b in original)
-        print(f"  备份 {len(original)} 字节 → {bak.name}（{'全零，空槽' if empty else '非空'}）")
+    import z30ptp
 
-        if not empty and not args.force:
-            print("× 目标槽位不是空的，非 --force 不写")
-            return 4
+    try:
+        cam = z30ptp.PtpCamera.open()
+    except Exception as exc:  # noqa: BLE001
+        print(f"× 连接相机失败：{exc}")
+        return 3
+    with cam:
+        return _commit(cam, TARGET_SLOT, data, errors, args.force)
 
-        # 2) 写入
-        print(f"  写入 {len(data)} 字节…")
-        t0 = time.time()
-        try:
-            cam.set_pict_ctrl(TARGET_SLOT, data)
-        except z30ptp.PtpError as exc:
-            print(f"× 写入被拒：{exc}")
-            print("  相机状态未改变。")
-            return 5
-        except Exception as exc:  # noqa: BLE001
-            print(f"× 写入异常：{type(exc).__name__}: {exc}")
-            print("  相机可能进入了异常状态，若屏幕无响应请关机拔电池 10 秒。")
-            return 6
-        print(f"  写入返回 OK（耗时 {time.time() - t0:.2f}s）")
 
-        # 3) 读回
-        time.sleep(0.4)
-        try:
-            back = cam.get_pict_ctrl(TARGET_SLOT)
-        except z30ptp.PtpError as exc:
-            print(f"× 读回失败：{exc}")
-            return 7
-        pl.save(OUT / f"readback_{TARGET_NAME}_{stamp}.bin", back)
+def _commit(cam, target_slot: int, data: bytes, errors: tuple, force: bool) -> int:
+    """公共的备份 → 写入 → 读回流程。cam 只需支持 get/set_pict_ctrl。"""
+    # 1) 备份
+    try:
+        original = cam.get_pict_ctrl(target_slot)
+    except errors as exc:
+        print(f"× 读备份失败：{exc}")
+        return 3
+    stamp = time.strftime("%H%M%S")
+    bak = pl.save(OUT / f"backup_{TARGET_NAME}_{stamp}.bin", original)
+    empty = all(b == 0 for b in original)
+    print(f"  备份 {len(original)} 字节 → {bak.name}（{'全零，空槽' if empty else '非空'}）")
+
+    if not empty and not force:
+        print("× 目标槽位不是空的，非 --force 不写")
+        return 4
+
+    # 2) 写入
+    print(f"  写入 {len(data)} 字节…")
+    t0 = time.time()
+    try:
+        cam.set_pict_ctrl(target_slot, data)
+    except errors as exc:
+        print(f"× 写入被拒：{exc}")
+        print("  相机状态未改变。")
+        return 5
+    except Exception as exc:  # noqa: BLE001
+        print(f"× 写入异常：{type(exc).__name__}: {exc}")
+        print("  相机可能进入了异常状态，若屏幕无响应请关机拔电池 10 秒。")
+        return 6
+    print(f"  写入返回 OK（耗时 {time.time() - t0:.2f}s）")
+
+    # 3) 读回
+    time.sleep(0.4)
+    try:
+        back = cam.get_pict_ctrl(target_slot)
+    except errors as exc:
+        print(f"× 读回失败：{exc}")
+        return 7
+    pl.save(OUT / f"readback_{TARGET_NAME}_{stamp}.bin", back)
 
     print(f"  读回 {len(back)} 字节")
     if len(back) == pl.PAYLOAD_SIZE and back == data:

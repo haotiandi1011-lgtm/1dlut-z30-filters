@@ -42,6 +42,7 @@ def main(argv: list[str] | None = None) -> int:
         "--add-data", f"{ROOT / 'webui' / 'index.html'};webui",
         "--add-data", f"{ROOT / 'samples'};samples",
         "--hidden-import", "webui.server",
+        "--hidden-import", "z30ptp",
         "--hidden-import", "usb",
         "--hidden-import", "usb.backend.libusb1",
         "--hidden-import", "usb.backend.libusb0",
@@ -67,7 +68,14 @@ def main(argv: list[str] | None = None) -> int:
         "============================================================\n\n"
         "【怎么启动】\n"
         "  双击 Z30影调工具.exe，会自动弹出窗口（用系统自带的 Edge 内核）。\n"
-        "  相机要先用 Zadig 把驱动换成 WinUSB，否则读写不了机身。\n\n"
+        "  两种连相机的方式，在网页右上角切换：\n"
+        "    · USB：先用 Zadig 把驱动换成 WinUSB；\n"
+        "    · Wi-Fi：不用装驱动，也不用打开无线传输器 WTU。完整流程：\n"
+        "        先启动本程序 → 相机设定菜单（扳手图标）→ 连接到计算机\n"
+        "        → 网络设定 → 新建配置文件 → 电脑连相机屏幕上的 SSID\n"
+        "        → 相机停在「正在将计算机与照相机配对」界面\n"
+        "        → 网页右上角切到 Wi-Fi → 连接成功即可写入。\n"
+        "      一条相机配置只认第一个连上它的电脑；换电脑要在相机上新建一条。\n\n"
         "【你的数据放在哪】\n"
         "  默认：C:\\Users\\<你的用户名>\\AppData\\Local\\Z30影调工具\\\n"
         "        （预设、隐藏列表、回收站、备份、拟合产物、日志都在这里）\n"
