@@ -98,6 +98,8 @@ final class AppModel: ObservableObject {
     @Published private(set) var slots: [CameraSlot] = []
     @Published private(set) var selectedSlot: Int?
     @Published private(set) var slotPreview: ParsedPayload?
+    /// 选中槽位的原始字节数：0 = 空，36 = 仅参数，614 = 完整载荷。
+    @Published private(set) var slotPreviewSize = 0
     /// 每个槽位写入前的原始字节，供「还原」用。
     @Published private(set) var backups: [Int: Data] = [:]
     /// 最近一次写入的逐字节比对结论。
@@ -239,7 +241,7 @@ final class AppModel: ObservableObject {
                     let name = try cam.handshake()
                     try cam.openSession()
                     let info = try cam.deviceInfo()
-                    let discovered = try cam.discoverSlots()
+                    let discovered = cam.listSlots()
                     return ConnectResult(
                         cameraName: name,
                         info: CameraInfoBox(
@@ -261,26 +263,22 @@ final class AppModel: ObservableObject {
                 self.slots = result.slots
                 self.busy = false
                 self.busyText = ""
+                let curved = result.slots.filter { $0.hasCurve }.count
                 self.log(
                     "已连接「\(result.cameraName)」\(result.info.model) 固件 \(result.info.firmware)"
-                        + " · 可写槽位 \(result.slots.count) 个"
+                        + " · 槽位 \(result.slots.count) 个（含曲线 \(curved) 个）"
                 )
-                if result.slots.isEmpty {
-                    self.message = "相机连上了，但没有发现可写槽位。确认相机里有自定义 Picture Control"
-                } else {
-                    self.selectSlot(result.slots[0].id)
+                if let first = result.slots.first {
+                    self.selectSlot(first.id)
                 }
             } catch {
                 self.busy = false
                 self.busyText = ""
                 self.connected = false
                 self.slots = []
-                var text = error.localizedDescription
-                if let ptp = error as? PtpIpError, case .handshake = ptp {
-                    text += "\n\n这个主机身份来自一次电脑端配对，只对那台相机有效。"
-                        + "换一台相机需要重新配对，0.3.1 会内置相机端的 PIN 配对流程。"
-                }
-                self.message = text
+                self.slotPreview = nil
+                self.slotPreviewSize = 0
+                self.message = error.localizedDescription
                 self.log("连接失败：\(error.localizedDescription)")
                 cam.close()
             }
@@ -294,6 +292,7 @@ final class AppModel: ObservableObject {
         slots = []
         selectedSlot = nil
         slotPreview = nil
+        slotPreviewSize = 0
         backups = [:]
         cameraName = ""
         cameraModel = ""
@@ -305,24 +304,47 @@ final class AppModel: ObservableObject {
 
     func selectSlot(_ slot: Int) {
         selectedSlot = slot
+        slotPreview = nil
+        slotPreviewSize = 0
         loadSlotPreview(slot)
     }
 
     private func loadSlotPreview(_ slot: Int) {
         guard let cam = client, connected else { return }
-        slotPreview = nil
         Task {
             do {
                 let data = try await Task.detached(priority: .userInitiated) {
                     try cam.getPictCtrl(slot: slot)
                 }.value
+                self.slotPreviewSize = data.count
                 if let parsed = try? Payload.parse(data) {
                     self.slotPreview = parsed
+                } else {
+                    self.slotPreview = nil
                 }
+                self.updateSlotCache(slot: slot, data: data)
             } catch {
+                self.slotPreviewSize = 0
+                self.slotPreview = nil
+                self.updateSlotCache(slot: slot, data: Data())
                 self.log("读槽位失败：\(error.localizedDescription)")
             }
         }
+    }
+
+    /// 用刚读到的字节刷新槽位摘要（空 / 仅参数 / 614 载荷及其名称）。
+    private func updateSlotCache(slot: Int, data: Data) {
+        guard let existing = slots.first(where: { $0.id == slot }) else { return }
+        let parsed = try? Payload.parse(data)
+        let updated = CameraSlot(
+            id: slot,
+            label: existing.label,
+            name: parsed?.name ?? "",
+            lutFirst: parsed?.first ?? 0,
+            lutLast: parsed?.last ?? 0,
+            size: data.count
+        )
+        slots = slots.map { $0.id == slot ? updated : $0 }
     }
 
     /// 把当前配方写进选中槽位：写前备份原字节，写完立刻读回逐字节比对。
@@ -347,6 +369,8 @@ final class AppModel: ObservableObject {
 
                 if result.original.count == 614 {
                     self.backups[slot] = result.original
+                } else {
+                    self.log("\(label) 原内容为仅参数形态（\(result.original.count) 字节），没有曲线可备份")
                 }
                 self.lastWriteResult = result.summary
                 self.busy = false
@@ -358,10 +382,12 @@ final class AppModel: ObservableObject {
                         label: label,
                         name: parsed.name,
                         lutFirst: parsed.first,
-                        lutLast: parsed.last
+                        lutLast: parsed.last,
+                        size: 614
                     )
                     self.slots = self.slots.map { $0.id == slot ? updated : $0 }
                     self.slotPreview = parsed
+                    self.slotPreviewSize = 614
                 }
             } catch {
                 self.busy = false

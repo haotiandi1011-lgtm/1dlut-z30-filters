@@ -34,7 +34,7 @@ struct DeviceCard: View {
                     row("型号", "\(model.cameraModel) · 固件 \(model.cameraFirmware)")
                     row("身份", model.hostIDText)
                 }
-                Text("相机只记住第一个连上它的身份。若提示「相机拒绝了这台主机」，在相机上新建一个网络配置文件后再连。")
+                Text("相机只记住第一个连上它的身份。若提示「相机拒绝了这台主机」，说明这条配置文件已被别的设备占用：在相机上删掉它，重新「创建配置文件 → 直接连接到计算机」后再连。")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)

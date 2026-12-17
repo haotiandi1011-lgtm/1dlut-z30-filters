@@ -1,8 +1,8 @@
 import SwiftUI
 
 /// 槽位卡：对标安卓端的槽位九宫格。
-/// 编号由客户端连接时扫描得出（Wi-Fi 下 614 字节的才是自定义槽位），
-/// 界面上按顺序叫 C1–C9。
+/// C1–C9 固定对应相机里的 0xC9–0xD1（和 USB 同一套编号）。
+/// Wi-Fi 下槽位有三种形态：空、仅参数（36 字节，没有曲线）、完整载荷（614 字节）。
 struct SlotCard: View {
     @EnvironmentObject private var model: AppModel
     @State private var confirmWrite = false
@@ -16,10 +16,10 @@ struct SlotCard: View {
     var body: some View {
         CardSection(
             title: "槽位",
-            subtitle: "写入前自动备份原内容，写完立刻读回比对"
+            subtitle: "C1–C9 对应相机里的自定义槽位，写完自动读回比对"
         ) {
             if model.slots.isEmpty {
-                Text(model.connected ? "没有发现可写槽位。确认相机里已存有自定义 Picture Control。" : "连上相机后，这里会列出 C1–C9。")
+                Text("连上相机后，这里会列出 C1–C9。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -40,6 +40,11 @@ struct SlotCard: View {
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
+            } else if model.selectedSlot != nil {
+                Text(slotStateText)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             if let result = model.lastWriteResult {
@@ -85,8 +90,26 @@ struct SlotCard: View {
             }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("原内容会备份在 App 里，写入后可以点「还原」写回去。")
+            Text(confirmMessage)
         }
+    }
+
+    private var slotStateText: String {
+        switch model.slotPreviewSize {
+        case 0:
+            return "\(model.selectedSlotLabel) 是空槽位。"
+        case 614:
+            return "\(model.selectedSlotLabel) 有完整曲线（614 字节）。"
+        default:
+            return "\(model.selectedSlotLabel) 当前是「仅参数」形态（\(model.slotPreviewSize) 字节），没有曲线可预览；写入后会变成完整曲线。"
+        }
+    }
+
+    private var confirmMessage: String {
+        if model.slotPreviewSize == 614 {
+            return "原内容会备份在 App 里，写入后可以点「还原」写回去。"
+        }
+        return "这个槽位现在没有完整曲线（\(model.slotPreviewSize == 0 ? "空" : "仅参数")），不会生成还原备份。写入后内容会被新曲线覆盖。"
     }
 
     private func slotButton(_ slot: CameraSlot) -> some View {
@@ -97,7 +120,7 @@ struct SlotCard: View {
             VStack(spacing: 2) {
                 Text(slot.label)
                     .font(.footnote.bold())
-                Text(slot.name.isEmpty ? "空" : slot.name)
+                Text(slotSubtitle(slot))
                     .font(.caption2)
                     .lineLimit(1)
                     .minimumScaleFactor(0.7)
@@ -114,5 +137,11 @@ struct SlotCard: View {
             )
         }
         .buttonStyle(.plain)
+    }
+
+    private func slotSubtitle(_ slot: CameraSlot) -> String {
+        if slot.isEmpty { return "空" }
+        if slot.hasCurve { return slot.name.isEmpty ? "未命名" : slot.name }
+        return "仅参数"
     }
 }

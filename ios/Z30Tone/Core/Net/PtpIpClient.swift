@@ -16,9 +16,10 @@ import Foundation
 /// 一旦被某台主机连过，后续只认那一个 ID，其他 ID 会收到 Init_Fail。
 /// 因此本类使用「首次启动生成并持久化」的随机身份，而不是写死某个值。
 ///
-/// 槽位编号与 USB 不同：Wi-Fi 下 0xC9–0xCF 返回 36 字节的内置影调描述符，
-/// 真正的 614 字节自定义载荷从 0xD0 起。所以这里不硬编码，而是扫描后按顺序
-/// 映射成 C1–C9。
+/// 槽位编号与 USB 相同：C1…C9 = 0xC9…0xD1（真机实测，2026-12-13）。
+/// Wi-Fi 下槽位有三种形态：空（0 字节 / 读失败）、「仅参数」（36 字节，没有曲线，
+/// 0xC9–0xCF 常见）、完整载荷（614 字节，0xD0/0xD1 常见）。
+/// 所以绝不能按「是否 614 字节」筛选，否则 C1–C7 会被漏掉、C8/C9 会被错叫成 C1/C2。
 enum PtpIpError: LocalizedError {
     case socket(String)
     case timeout
@@ -45,10 +46,15 @@ struct CameraSlot: Identifiable, Hashable {
     let id: Int
     /// 界面上的名字，C1…C9。
     let label: String
-    /// 载荷里的名称字段。
+    /// 载荷里的名称字段（仅 614 字节时才有）。
     let name: String
     let lutFirst: Int
     let lutLast: Int
+    /// 读到的原始字节数：0 = 空，36 = 仅参数形态（没有曲线），614 = 完整载荷。
+    let size: Int
+
+    var isEmpty: Bool { size == 0 }
+    var hasCurve: Bool { size == 614 }
 }
 
 /// 设备信息里我们关心的几项。
@@ -164,7 +170,12 @@ final class PtpIpClient: @unchecked Sendable {
         let (type, ack) = try receivePacket()
 
         if type == 5 {
-            throw PtpIpError.handshake("相机拒绝了这台主机（Init_Fail）")
+            let reason = ack.count >= 8 ? Self.u32(ack, 4) : 0
+            throw PtpIpError.handshake(
+                "相机拒绝了这台主机（Init_Fail，原因 \(reason)）。\n"
+                    + "这条网络配置文件已经被另一台主机占用——相机只认第一个连上它的身份。\n"
+                    + "请到相机上删除这条配置文件，再「创建配置文件 → 直接连接到计算机」后重连。"
+            )
         }
         guard type == 2, ack.count >= 24 else {
             throw PtpIpError.handshake("期望 Init_Ack，收到类型 \(type)")
@@ -224,7 +235,7 @@ final class PtpIpClient: @unchecked Sendable {
         )
     }
 
-    /// 读槽位原始载荷。非自定义槽位会返回 36 字节的描述符。
+    /// 读槽位原始载荷。空槽位可能返回 36 字节的「仅参数」形态（没有曲线）。
     func getPictCtrl(slot: Int) throws -> Data {
         let (code, data) = try transact(opCode: 0x90CC, params: [UInt32(slot), 0], expectData: true)
         guard code == 0x2001 else { throw PtpIpError.camera(code: code) }
@@ -237,29 +248,27 @@ final class PtpIpClient: @unchecked Sendable {
         guard code == 0x2001 else { throw PtpIpError.camera(code: code) }
     }
 
-    /// 扫描出自定义槽位并映射成 C1…C9。
+    /// C1…C9 固定对应 0xC9…0xD1，和 USB 同一套编号（真机实测）。
     ///
-    /// 依据实测：Wi-Fi 下 0xC9–0xCF 返回 36 字节内置影调描述符，
-    /// 614 字节的才是可写自定义槽位。按编号升序编号为 C1…C9。
-    func discoverSlots(range: ClosedRange<Int> = 0xC0...0xE0) throws -> [CameraSlot] {
-        var found: [CameraSlot] = []
-        for slot in range {
-            guard let data = try? getPictCtrl(slot: slot), data.count == 614 else { continue }
-            let name = Self.payloadName(data)
-            let first = Int(Self.u16be(data, 0x66))
-            let last = Int(Self.u16be(data, 0x66 + 255 * 2))
-            found.append(
-                CameraSlot(
-                    id: slot,
-                    label: "C\(found.count + 1)",
-                    name: name,
-                    lutFirst: first,
-                    lutLast: last
-                )
+    /// 逐个读 9 个槽位，按实际返回字节数区分形态：
+    /// 0 = 空，36 = 「仅参数」（没有曲线，0xC9–0xCF 常见），614 = 完整载荷（0xD0/0xD1 常见）。
+    /// 不要按 614 筛选，也不要重新编号。
+    static let slotRange = 0xC9...0xD1
+
+    func listSlots() -> [CameraSlot] {
+        Self.slotRange.enumerated().map { index, slot in
+            let data = try? getPictCtrl(slot: slot)
+            let bytes = data ?? Data()
+            let isPayload = bytes.count == 614
+            return CameraSlot(
+                id: slot,
+                label: "C\(index + 1)",
+                name: isPayload ? Self.payloadName(bytes) : "",
+                lutFirst: isPayload ? Int(Self.u16be(bytes, 0x66)) : 0,
+                lutLast: isPayload ? Int(Self.u16be(bytes, 0x66 + 255 * 2)) : 0,
+                size: bytes.count
             )
-            if found.count >= 9 { break }
         }
-        return found
     }
 
     // MARK: - 事务
